@@ -1,0 +1,27 @@
+# 来自 Batch 5A 任务简报 att-ef31a30e2ad7。用户在该简报里授权写完即做。
+id: incremental-synthesis
+title: 只合成未就绪段，并把参考音按内容哈希上传一次
+status: implemented
+source: docs/plans
+requirement: |
+  生成请求立刻入队并返回，不再堵住整章合成。已经就绪且音频文件仍在的段保持原字节。
+  失败或未就绪的段重新排队。同一份参考音在进程内按 sha256 只上传一次；合成返回 404 时丢掉缓存并重传一次。
+non_goals:
+  - 不改段文件的 UUID 路径
+  - 不恢复 Gradio session_hash
+  - 不连接本机 7860 上的 Index-TTS
+notes: |
+  assumedApproval: hflow briefing att-ef31a30e2ad7（Batch 5A P0 b5-audiobook）
+criteria:
+  - id: AC-1
+    given: 一章三段里有两段已经 ready，并且磁盘上的音频文件非空
+    when: 再次生成，或队列里 running 的任务在重启后被重新装入
+    then: 合成器只跑未就绪的那一段，已就绪文件的字节哈希不变，running 回到 queued，GET /api/queue 能看到队列
+    verify: auto
+    verified: test/incremental-queue.test.js
+  - id: AC-2
+    given: 五段共用同一份参考音，合成走假的 Gradio
+    when: 连续合成；或第一次合成返回 404
+    then: 成功路径只上传一次；404 时清除缓存并再上传一次，之后成功
+    verify: auto
+    verified: test/reference-cache.test.js

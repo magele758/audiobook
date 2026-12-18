@@ -146,7 +146,28 @@ async function main() {
     ['POST generate first book', async () => {
       const generated = await postJson(base, `/api/books/${state.pdfBookId}/generate`, {});
       assert(generated.status === 200, `status ${generated.status}`);
-      const chapters = generated.data.book?.chapters;
+      assert(generated.data.queued === true, `queued ${JSON.stringify(generated.data)}`);
+      const deadline = Date.now() + 10_000;
+      let book;
+      let last = null;
+      while (Date.now() < deadline) {
+        const listed = await getJson(`${base}/api/books/${state.pdfBookId}`);
+        last = listed;
+        const chapters = listed.data.book?.chapters;
+        const segments = Array.isArray(chapters)
+          ? chapters.flatMap((chapter) => chapter.segments ?? [])
+          : [];
+        const ready = listed.status === 200
+          && segments.length > 0
+          && segments.every((segment) => segment.audio?.status === 'ready');
+        if (ready) {
+          book = listed.data.book;
+          break;
+        }
+        await sleep(20);
+      }
+      assert(book, `segments not ready: ${JSON.stringify(last)}`);
+      const chapters = book.chapters;
       assert(Array.isArray(chapters) && chapters.length > 0, 'generate returned no chapters');
       const segments = chapters.flatMap((chapter) => chapter.segments ?? []);
       assert(segments.length > 0, 'generate returned no segments');

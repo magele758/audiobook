@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
-import { buildGenSingleData, synthesizeIndexTts } from '../src/indextts.js';
+import { beforeEach, describe, test } from 'node:test';
+import { buildGenSingleData, clearReferenceUploadCache, synthesizeIndexTts } from '../src/indextts.js';
+
+beforeEach(() => clearReferenceUploadCache());
 
 const origin = 'https://tts.example';
 const baseUrl = `${origin}/gradio_api/`;

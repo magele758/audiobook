@@ -214,9 +214,29 @@ describe('audiobook mvp', { concurrency: false, timeout: 60000 }, () => {
       const bookId = imported.body.book.id;
       const generated = await postJson(base, `/api/books/${bookId}/generate`, {});
       assert.equal(generated.response.status, 200);
-      assert.equal(generated.body.book.chapters.length, 2);
-      assert.equal(generated.body.book.audio, undefined);
-      for (const chapter of generated.body.book.chapters) {
+      assert.equal(generated.body.queued, true);
+      const deadline = Date.now() + 10_000;
+      let book;
+      let lastBook = null;
+      while (Date.now() < deadline) {
+        const listed = await fetch(`${base}/api/books/${bookId}`);
+        const payload = await listed.json();
+        lastBook = { status: listed.status, body: payload };
+        const chapters = payload.book && Array.isArray(payload.book.chapters) ? payload.book.chapters : [];
+        const segments = chapters.flatMap((chapter) => chapter.segments || []);
+        const ready = listed.status === 200
+          && segments.length > 0
+          && segments.every((segment) => segment.audio && segment.audio.status === 'ready');
+        if (ready) {
+          book = payload.book;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(book, `segments not ready: ${JSON.stringify(lastBook)}`);
+      assert.equal(book.chapters.length, 2);
+      assert.equal(book.audio, undefined);
+      for (const chapter of book.chapters) {
         assert.equal(chapter.audio, undefined);
         assert.ok(chapter.segments.length >= 1);
         for (const segment of chapter.segments) {
