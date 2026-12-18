@@ -413,13 +413,37 @@ function openBookChapter(book, index) {
   selectChapter(book, index);
 }
 
+function jobsFromQueue(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.jobs)) return payload.jobs;
+  return [];
+}
+
+function bookIsGenerating(jobs, bookId) {
+  return jobs.some((job) => job.bookId === bookId && (job.status === 'queued' || job.status === 'running'));
+}
+
+async function waitForBookQueue(bookId) {
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    const response = await fetch('/api/queue');
+    const payload = await readJson(response);
+    if (!bookIsGenerating(jobsFromQueue(payload), bookId)) return;
+    if (Date.now() >= deadline) throw new Error('生成超时');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+}
+
 async function generateCurrent() {
   if (!activeBook) return;
+  const bookId = activeBook.id;
   setMessage('正在生成段落片段…');
-  const response = await fetch(`/api/books/${activeBook.id}/generate`, { method: 'POST' });
+  const response = await fetch(`/api/books/${bookId}/generate`, { method: 'POST' });
   const payload = await readJson(response);
-  activeBook = payload.book;
-  renderChapters(activeBook);
+  if (payload.queued === true) {
+    setMessage('已加入生成队列…');
+    await waitForBookQueue(bookId);
+  }
   await loadLibrary();
   const failed = activeBook.chapters.reduce((count, chapter) => (
     count + segmentsOf(chapter).filter((segment) => segment.audio.status === 'failed').length
@@ -431,8 +455,10 @@ async function generateOne(bookId, chapterId) {
   setMessage('正在生成这一章的段落…');
   const response = await fetch(`/api/books/${bookId}/chapters/${chapterId}/generate`, { method: 'POST' });
   const payload = await readJson(response);
-  activeBook = payload.book;
-  renderChapters(activeBook);
+  if (payload.queued === true) {
+    setMessage('已加入生成队列…');
+    await waitForBookQueue(bookId);
+  }
   await loadLibrary();
   setMessage('这一章已处理。');
 }

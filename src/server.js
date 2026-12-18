@@ -6,10 +6,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { splitPlainText } from './chapters.js';
 import { extractHtml, extractPdfText } from './extract.js';
 import { testIndexTts } from './indextts.js';
+import { createGenerationQueue } from './generation-queue.js';
 import {
   addBook,
-  generateBook,
-  generateChapter,
   getBook,
   hasVoiceRef,
   httpError,
@@ -267,10 +266,15 @@ async function ttsStatus(libraryDir) {
 async function handle(req, res, context) {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = url.pathname;
-  const { libraryDir, fetchImpl, synthesizer } = context;
+  const { libraryDir, fetchImpl } = context;
 
   if (req.method === 'GET' && STATIC[pathname]) {
     sendStatic(res, STATIC[pathname]);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/queue') {
+    sendJson(res, 200, await context.queue.snapshot());
     return;
   }
 
@@ -343,8 +347,17 @@ async function handle(req, res, context) {
   const generateBookMatch = pathname.match(/^\/api\/books\/([^/]+)\/generate$/);
   if (req.method === 'POST' && generateBookMatch) {
     const bookId = requireId(decodeURIComponent(generateBookMatch[1]));
-    const book = await generateBook(libraryDir, bookId, { synthesizer });
-    sendJson(res, 200, { book: presentBook(book) });
+    await readJson(req);
+    const { added, paused, revision, jobs } = await context.queue.enqueue({ bookId });
+    sendJson(res, 200, {
+      queued: true,
+      bookId,
+      chapterId: null,
+      added,
+      paused,
+      revision,
+      jobs,
+    });
     return;
   }
 
@@ -352,8 +365,20 @@ async function handle(req, res, context) {
   if (req.method === 'POST' && generateChapterMatch) {
     const bookId = requireId(decodeURIComponent(generateChapterMatch[1]));
     const chapterId = requireId(decodeURIComponent(generateChapterMatch[2]));
-    const book = await generateChapter(libraryDir, bookId, chapterId, { synthesizer });
-    sendJson(res, 200, { book: presentBook(book) });
+    await readJson(req);
+    const { added, paused, revision, jobs } = await context.queue.enqueue({
+      bookId,
+      chapterIds: [chapterId],
+    });
+    sendJson(res, 200, {
+      queued: true,
+      bookId,
+      chapterId,
+      added,
+      paused,
+      revision,
+      jobs,
+    });
     return;
   }
 
@@ -385,8 +410,9 @@ export async function startServer({
 } = {}) {
   if (!libraryDir) throw new Error('libraryDir is required');
   await mkdir(libraryDir, { recursive: true });
+  const queue = await createGenerationQueue(libraryDir, { synthesizer });
   const server = http.createServer((req, res) => {
-    handle(req, res, { libraryDir, fetchImpl, synthesizer }).catch((error) => {
+    handle(req, res, { libraryDir, fetchImpl, queue }).catch((error) => {
       if (res.headersSent) {
         res.destroy();
         return;
@@ -398,13 +424,15 @@ export async function startServer({
   await new Promise((resolve) => {
     server.listen(port, host, resolve);
   });
+  queue.start();
   const address = server.address();
   return {
     url: `http://127.0.0.1:${address.port}`,
     port: address.port,
     host: address.address,
-    close() {
-      return new Promise((resolve, reject) => {
+    async close() {
+      await queue.close();
+      await new Promise((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
         server.closeAllConnections();
       });

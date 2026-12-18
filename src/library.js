@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { synthesizeIndexTts } from './indextts.js';
 import { splitParagraphs } from './paragraphs.js';
@@ -7,6 +7,13 @@ import { synthesizeToFile } from './synthesize.js';
 const SEGMENT_CHARS = 320;
 
 let writeQueue = Promise.resolve();
+let generationTail = Promise.resolve();
+
+export function generationGate(fn) {
+  const run = generationTail.then(fn, fn);
+  generationTail = run.then(() => {}, () => {});
+  return run;
+}
 
 export function httpError(status, message) {
   const error = new Error(message);
@@ -100,13 +107,13 @@ export async function previewVoice(dir, text) {
     if (error.code === 'ENOENT') throw httpError(400, '先上传音色样本');
     throw error;
   }
-  return synthesizeIndexTts({
+  return generationGate(() => synthesizeIndexTts({
     baseUrl: settings.baseUrl,
     text,
     referenceWav,
     lang: settings.lang,
     durationFactor: settings.durationFactor,
-  });
+  }));
 }
 
 export async function readRegistry(dir) {
@@ -206,11 +213,51 @@ function findSegment(registry, bookId, chapterId, segmentId) {
   return segment;
 }
 
-async function runSegment(dir, bookId, chapterId, segment, synthesizer) {
+async function segmentHasReadyAudio(dir, segment) {
+  const relativePath = segment?.audio?.relativePath;
+  if (segment?.audio?.status !== 'ready' || typeof relativePath !== 'string' || relativePath.length === 0) {
+    return false;
+  }
+  const root = path.resolve(dir);
+  const filePath = path.resolve(root, relativePath);
+  const relative = path.relative(root, filePath);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.size > 0;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function pendingJobs(dir, chapters) {
+  const jobs = [];
+  for (const chapter of chapters) {
+    for (const segment of chapter.segments) {
+      if (await segmentHasReadyAudio(dir, segment)) continue;
+      jobs.push({
+        chapterId: chapter.id,
+        id: segment.id,
+        index: segment.index,
+        text: segment.text,
+      });
+    }
+  }
+  return jobs;
+}
+
+export async function countPendingSegments(dir, chapters) {
+  const jobs = await pendingJobs(dir, chapters);
+  return jobs.length;
+}
+
+async function runSegment(dir, bookId, chapterId, segment, synthesizer, signal) {
+  if (signal?.aborted) return;
   const relativePath = `audio/${bookId}/${chapterId}/${segment.id}.wav`;
   const filePath = path.join(dir, relativePath);
   try {
-    const bytes = await synthesizer(segment.text, filePath);
+    const bytes = await synthesizer(segment.text, filePath, signal);
     await mutate(dir, (registry) => {
       const found = findSegment(registry, bookId, chapterId, segment.id);
       found.audio.status = 'ready';
@@ -220,6 +267,7 @@ async function runSegment(dir, bookId, chapterId, segment, synthesizer) {
       found.audio.error = null;
     });
   } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') return;
     await mutate(dir, (registry) => {
       const found = findSegment(registry, bookId, chapterId, segment.id);
       found.audio.status = 'failed';
@@ -240,13 +288,14 @@ async function resolveSynthesizer(dir, options) {
     if (error.code === 'ENOENT') throw httpError(400, '先在 Index-TTS 音色里上传参考音');
     throw error;
   }
-  return async (text, filePath) => {
+  return async (text, filePath, signal) => {
     const buffer = await synthesizeIndexTts({
       baseUrl: settings.baseUrl,
       text,
       referenceWav,
       lang: settings.lang,
       durationFactor: settings.durationFactor,
+      signal,
     });
     await mkdir(path.dirname(filePath), { recursive: true });
     await writeFile(filePath, buffer);
@@ -254,26 +303,27 @@ async function resolveSynthesizer(dir, options) {
   };
 }
 
-async function synthesizeSegments(dir, bookId, jobs, synthesizer) {
-  // Index-TTS is one GPU, so segments run one at a time.
-  for (const segment of jobs) {
-    await runSegment(dir, bookId, segment.chapterId, segment, synthesizer);
+async function synthesizeSegments(dir, bookId, jobs, synthesizer, signal) {
+  for (const job of jobs) {
+    await generationGate(async () => {
+      const book = await getBook(dir, bookId);
+      const chapter = book?.chapters.find((item) => item.id === job.chapterId);
+      const segment = chapter?.segments.find((item) => item.id === job.id);
+      if (segment && await segmentHasReadyAudio(dir, segment)) return;
+      if (signal?.aborted) return;
+      await runSegment(dir, bookId, job.chapterId, segment ?? job, synthesizer, signal);
+    });
   }
-}
-
-function jobsFor(chapters) {
-  return chapters.flatMap((chapter) => chapter.segments.map((segment) => ({
-    chapterId: chapter.id,
-    id: segment.id,
-    text: segment.text,
-  })));
 }
 
 export async function generateBook(dir, bookId, options = {}) {
   const book = await getBook(dir, bookId);
   if (!book) throw httpError(404, 'book not found');
+  if (options.signal?.aborted) return book;
+  const jobs = await pendingJobs(dir, book.chapters);
+  if (jobs.length === 0) return book;
   const synthesizer = await resolveSynthesizer(dir, options);
-  await synthesizeSegments(dir, bookId, jobsFor(book.chapters), synthesizer);
+  await synthesizeSegments(dir, bookId, jobs, synthesizer, options.signal);
   return getBook(dir, bookId);
 }
 
@@ -282,7 +332,10 @@ export async function generateChapter(dir, bookId, chapterId, options = {}) {
   if (!book) throw httpError(404, 'book not found');
   const chapter = book.chapters.find((item) => item.id === chapterId);
   if (!chapter) throw httpError(404, 'chapter not found');
+  if (options.signal?.aborted) return book;
+  const jobs = await pendingJobs(dir, [chapter]);
+  if (jobs.length === 0) return book;
   const synthesizer = await resolveSynthesizer(dir, options);
-  await synthesizeSegments(dir, bookId, jobsFor([chapter]), synthesizer);
+  await synthesizeSegments(dir, bookId, jobs, synthesizer, options.signal);
   return getBook(dir, bookId);
 }

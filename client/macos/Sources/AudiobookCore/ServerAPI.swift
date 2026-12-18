@@ -100,13 +100,34 @@ public struct ServerAPI: Sendable {
     }
 
     public func generateBook(id: String) async throws -> Book {
-        let data = try await send(
+        _ = try await send(
             path: ["api", "books", id, "generate"],
             method: "POST",
             body: Data("{}".utf8),
             timeout: 3600
         )
-        return try Self.book(from: data)
+        let deadline = Date().addingTimeInterval(3600)
+        while true {
+            let queueData = try await send(path: ["api", "queue"], method: "GET", body: nil, timeout: 30)
+            let jobs: [QueueJob]
+            do {
+                jobs = try JSONDecoder().decode(QueueEnvelope.self, from: queueData).jobs
+            } catch {
+                throw ServerFailure(message: "队列数据无法解析")
+            }
+            let waiting = jobs.contains { job in
+                job.bookId == id && (job.status == "queued" || job.status == "running")
+            }
+            if !waiting {
+                break
+            }
+            if Date() >= deadline {
+                throw ServerFailure(message: "生成超时")
+            }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        let bookData = try await send(path: ["api", "books", id], method: "GET", body: nil, timeout: 30)
+        return try Self.book(from: bookData)
     }
 
     static func interpret(data: Data, response: URLResponse) throws -> ServerPayload {
@@ -267,4 +288,13 @@ private struct VoiceBody: Encodable {
 
 private struct PreviewBody: Encodable {
     var text: String
+}
+
+private struct QueueEnvelope: Decodable {
+    var jobs: [QueueJob]
+}
+
+private struct QueueJob: Decodable {
+    var bookId: String
+    var status: String
 }

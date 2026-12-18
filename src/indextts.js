@@ -1,4 +1,13 @@
+import { createHash } from 'node:crypto';
+
 const LANGS = ['ZH', 'EN', 'JA', 'AR', 'ES'];
+const referenceUploadCache = new Map();
+const referenceUploadInflight = new Map();
+
+export function clearReferenceUploadCache() {
+  referenceUploadCache.clear();
+  referenceUploadInflight.clear();
+}
 
 export function buildGenSingleData({
   promptFile,
@@ -100,6 +109,29 @@ async function uploadReference(origin, referenceWav, fetchImpl, signal) {
     return fileData(await response.json());
   }
   throw new Error(last);
+}
+
+function referenceUploadKey(origin, referenceWav) {
+  const hash = createHash('sha256').update(referenceWav).digest('hex');
+  return `${origin}\0${hash}`;
+}
+
+async function loadReferenceFile(origin, referenceWav, fetchImpl, signal) {
+  const key = referenceUploadKey(origin, referenceWav);
+  const cached = referenceUploadCache.get(key);
+  if (cached) return { key, promptFile: cached };
+
+  const existing = referenceUploadInflight.get(key);
+  if (existing) return { key, promptFile: await existing };
+
+  const pending = uploadReference(origin, referenceWav, fetchImpl, signal).then((promptFile) => {
+    if (referenceUploadInflight.get(key) === pending) referenceUploadCache.set(key, promptFile);
+    return promptFile;
+  }).finally(() => {
+    if (referenceUploadInflight.get(key) === pending) referenceUploadInflight.delete(key);
+  });
+  referenceUploadInflight.set(key, pending);
+  return { key, promptFile: await pending };
 }
 
 function parseSseBlock(block) {
@@ -220,13 +252,16 @@ export async function synthesizeIndexTts({
   if (line.length > 500) throw new Error('text exceeds 500 characters');
   if (referenceWav == null) throw new Error('referenceWav is required');
 
-  let promptFile = await uploadReference(origin, referenceWav, fetchImpl, signal);
+  const loaded = await loadReferenceFile(origin, referenceWav, fetchImpl, signal);
+  let promptFile = loaded.promptFile;
   let result;
   try {
     result = await callGenSingle(origin, promptFile, line, lang, durationFactor, fetchImpl, signal);
   } catch (error) {
     if (error?.name === 'AbortError' || !isNotFound(error)) throw error;
+    referenceUploadCache.delete(loaded.key);
     promptFile = await uploadReference(origin, referenceWav, fetchImpl, signal);
+    referenceUploadCache.set(loaded.key, promptFile);
     result = await callGenSingle(origin, promptFile, line, lang, durationFactor, fetchImpl, signal);
   }
 
